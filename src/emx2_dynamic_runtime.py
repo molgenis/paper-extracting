@@ -28,6 +28,13 @@ COHORT_RUNTIME_TABLES: Tuple[str, ...] = (
     "Documentation",
 )
 
+# Include Collections in ontology fetching and preflight only.
+# Do not alter the extraction/model-file table selection.
+COHORT_DEPENDENCY_TABLES: Tuple[str, ...] = (
+    *COHORT_RUNTIME_TABLES,
+    "Collections",
+)
+
 COHORT_TASK_TEMPLATE_TARGETS: Dict[str, Dict[str, str]] = {
     "task_overview": {
         "internal_identifiers[]": "Internal identifiers",
@@ -212,8 +219,12 @@ def _github_repo() -> str:
 
 
 def _github_refs() -> List[str]:
+    requested_ref = (os.environ.get("MOLGENIS_EMX2_REF") or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{40}", requested_ref):
+        return [requested_ref]
+
     refs = [
-        (os.environ.get("MOLGENIS_EMX2_REF") or "main").strip(),
+        requested_ref or "main",
         "main",
         "master",
     ]
@@ -328,7 +339,7 @@ def _safe_cache_name(rel_path: str) -> str:
 
 
 def _load_csv_rows(path: Path) -> List[Dict[str, str]]:
-    with path.open("r", encoding="utf-8", newline="") as f:
+    with path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         return [
             {str(k or ""): str(v or "") for k, v in row.items()}
@@ -404,7 +415,18 @@ def _resolve_source_path(
     *,
     local_root: str | None = None,
     cache_dir: str | None = None,
+    isolated_source_root: str | None = None,
 ) -> Tuple[Optional[str], Optional[str]]:
+    if isolated_source_root is not None:
+        root = Path(isolated_source_root).expanduser().resolve()
+        for rel_path in rel_paths:
+            if not rel_path:
+                continue
+            candidate = (root / rel_path).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file():
+                return rel_path, str(candidate)
+        return None, None
+
     roots = _candidate_local_roots(local_root)
     cwd = Path.cwd()
     cache_path = Path(cache_dir).expanduser().resolve() if cache_dir else None
@@ -457,6 +479,30 @@ def build_runtime_registry(
         fallback_schema_csv=fallback_schema_csv,
         cache_dir=cache_dir,
     )
+    requested_ref = (
+        os.environ.get("MOLGENIS_EMX2_REF") or ""
+    ).strip()
+
+    isolated_source_root = None
+
+    if re.fullmatch(r"[0-9a-fA-F]{40}", requested_ref):
+        kind = model_source.get("kind")
+
+        if kind == "local_root":
+            isolated_source_root = model_source.get("root")
+        elif kind == "github_repo":
+            if model_source.get("ref") != requested_ref:
+                raise RuntimeError(
+                    "EMX2 model revision differs from pinned revision."
+                )
+            isolated_source_root = model_source.get("repo_root")
+
+        if not isolated_source_root:
+            raise FileNotFoundError(
+                "Pinned EMX2 evaluation requires a model source "
+                "root; fallback schema CSV is insufficient."
+            )
+
     selected_tables = set(tables or [])
 
     table_extends: Dict[str, str] = {}
@@ -529,6 +575,7 @@ def build_runtime_registry(
                 rel_paths,
                 local_root=local_root,
                 cache_dir=cache_dir,
+                isolated_source_root=isolated_source_root,
             )
             if rel_path and rel_path not in sources:
                 sources[rel_path] = {
@@ -815,7 +862,7 @@ def main() -> None:
     if args.cmd == "required-paths":
         for rel_path in required_fetch_paths(
             args.profile,
-            tables=tables,
+            tables=COHORT_DEPENDENCY_TABLES,
             local_root=args.local_root,
             fallback_schema_csv=args.fallback_schema_csv,
         ):
